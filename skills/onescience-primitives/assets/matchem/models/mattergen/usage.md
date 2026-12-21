@@ -1,6 +1,6 @@
 # launch
 
-**训练入口**：使用已安装包的 `onescience.models.mattergen.diffusion.run.main`。先在目标环境确认模块来源和签名，无需定位源码仓库：
+**训练入口**：使用已安装包的 `onescience.models.mattergen.diffusion.run.main`。先在目标环境确认模块来源和签名：
 
 ```python
 import inspect
@@ -19,6 +19,10 @@ from onescience.models.mattergen.diffusion.run import main
 def train(config_path):
     cfg = OmegaConf.merge(OmegaConf.structured(Config), OmegaConf.load(config_path))
     return main(cfg)
+
+if __name__ == "__main__":
+    import sys
+    train(sys.argv[1])
 ```
 
 **生成入口**：
@@ -42,7 +46,7 @@ PY
 
 # input_schema
 
-**MP-20 无条件训练起始配置**。包内 `Config` 的三个组件默认都是空字典，`checkpoint_path=None`、`auto_resume=False`。下面是显式组合的单设备试跑值，不是包默认值或正式训练配方。将本段 YAML 作为上方 `train(config_path)` 的输入，不依赖源码树。
+**MP-20 无条件训练起始配置**。包内 `Config` 的三个组件默认都是空字典，`checkpoint_path=None`、`auto_resume=False`。下面是显式组合的单设备试跑值，不是包默认值或正式训练配方。将本段 YAML 作为上方 `train(config_path)` 的输入。
 
 必填环境变量：`MP20_CACHE` 指向含 `train/`、`val/` 的预处理缓存根目录；`GEMNET_SCALE` 指向匹配版本的 `gemnet-dT.json`。可用 `importlib.resources.files("onescience.models.mattergen.common.gemnet").joinpath("gemnet-dT.json")` 检查安装包是否包含该资源；缺失时需另行提供，不能用模型权重代替。
 
@@ -149,7 +153,31 @@ lightning_module:
               num_steps: 1000
 ```
 
-正式训练前移除两项 `limit_*_batches`，设置轮数、批量与输出目录。更换数据集时重新核对原子数密度 `limit_density`（单位：原子/Å³）；增加条件属性时需同步调整嵌入与 `latent_dim`。
+**MP-20 正式训练（PyTorch Lightning 2.2.1）**。将上面完整 YAML 的 `trainer` 整段替换如下，避免保留两项 `limit_*_batches` 和试跑的 `num_sanity_val_steps: 0`。在原有 `data_module` 内将 `batch_size` 改为 `{train: 4, val: 4, test: 4}`，保留数据集和模型定义。以下称修改后的完整文件为 `train.yaml`。
+
+```yaml
+trainer:
+  _target_: pytorch_lightning.Trainer
+  accelerator: gpu
+  devices: 8
+  num_nodes: 1
+  strategy:
+    _target_: pytorch_lightning.strategies.ddp.DDPStrategy
+    find_unused_parameters: true
+  max_epochs: 900
+  accumulate_grad_batches: 16
+  gradient_clip_val: 0.5
+  gradient_clip_algorithm: value
+  check_val_every_n_epoch: 5
+  default_root_dir: ${oc.env:OUTPUT_DIR}
+  logger: false
+  enable_checkpointing: true
+```
+
+- 每次完整更新的有效全局批量为 `data_module.batch_size.train × devices × num_nodes × accumulate_grad_batches`，此处为 4 × 8 × 1 × 16 = 512。单卡正式训练改为 `devices: 1`、`strategy: auto`，按目标批量调整累积步数。
+- `diffusion.run.main` 用 Hydra 直接实例化 Trainer，不转换参数名。用 `trainer.max_epochs`、`trainer.default_root_dir`，不要传 `trainer.epochs`、`trainer.out_dir`、`trainer.output_dir` 或 `trainer.batch_size`。每次新训练将 `OUTPUT_DIR` 设为所有进程共享的可写新目录；上述无 logger 配置默认写入其中的 `config.yaml` 和 `checkpoints/`。若要单独指定检查点目录，用 `trainer.callbacks` 中的 `pytorch_lightning.callbacks.ModelCheckpoint.dirpath`。
+
+更换数据集时重新核对原子数密度 `limit_density`（单位：原子/Å³）；增加条件属性时需同步调整嵌入与 `latent_dim`。
 
 训练需要已完成组合的配置，含 `trainer`、`data_module` 和 `lightning_module` 三个可实例化的配置块（含相应 `_target_`）。数据路径与划分由数据模块指定。空的 `Config()`、仅含覆盖参数的 YAML 或权重目录均不能替代完整训练配置。
 
@@ -163,14 +191,31 @@ lightning_module:
 
 CrystalGenerator.generate 接收条件并返回生成结构集合。GemNetTDenoiser 和 adapter 由生成器或模型配置组装。
 
-- `models.mattergen.generator.CrystalGenerator` 的调用边界为 `generate(self, batch_size: int | None=None, num_batches: int | None=None, target_compositions_dict: list[dict[str, float]] | None=None, output_dir: str='outputs')`。`src/onescience/models/mattergen/generator.py:181`
-- `models.mattergen.denoiser.GemNetTDenoiser` 的调用边界为 `forward(self, x: ChemGraph, t: torch.Tensor)`。`src/onescience/models/mattergen/denoiser.py:170`
+- `models.mattergen.generator.CrystalGenerator` 的调用边界为 `generate(self, batch_size: int | None=None, num_batches: int | None=None, target_compositions_dict: list[dict[str, float]] | None=None, output_dir: str='outputs')`。
+- `models.mattergen.denoiser.GemNetTDenoiser` 的调用边界为 `forward(self, x: ChemGraph, t: torch.Tensor)`。
 
 # main_functions
 
 生成器加载检查点和采样设定，去噪模型更新周期图；条件适配器把支持的性质嵌入接入去噪器。
 
 # execution_resources
+
+**多卡启动只选一种方式**。以下 `train_mp20.py` 指上方带主入口保护的调用方脚本。先配置 `MP20_CACHE` 和 `GEMNET_SCALE`。
+
+- 非 Slurm 单机：确认进程可见 8 卡，设置 `OUTPUT_DIR` 后执行一次 `python train_mp20.py train.yaml`，由 Lightning DDP 创建其余进程。
+- Slurm 原生 DDP：由 `srun` 每卡启动一个进程。Lightning 2.2.1 的 `SLURMEnvironment` 要求 `--nodes=num_nodes`、`--ntasks-per-node=devices`，总任务数 `--ntasks=num_nodes × devices`。每个进程应可见本节点分配的全部卡，由本地 rank 选卡。单节点八卡示例（资源名按站点调整）：
+
+```bash
+#!/bin/bash
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=8
+#SBATCH --ntasks=8
+#SBATCH --gres=dcu:8
+export OUTPUT_DIR="$PWD/outputs/mp20-$SLURM_JOB_ID"
+srun python train_mp20.py train.yaml
+```
+
+Slurm 原生 DDP 下，`devices: 8` 不能搭配 `--ntasks-per-node=1`。检测到 Slurm 时，Lightning 会校验每节点任务数，不会为单个任务自动补齐其余 rank。不要在每个任务内再套 `torchrun`，也不要改用 `ddp_spawn` 或 `ddp_fork` 来绕过任务数校验。先核对 `SLURM_NTASKS_PER_NODE`、`SLURM_NTASKS`、`SLURM_NNODES` 与 Trainer 配置。
 
 训练需 PyTorch Lightning、Hydra、OmegaConf 和所选数据与模型依赖。设备及检查点保存策略由 `trainer` 配置决定。生成和微调另需兼容的预训练权重。
 
